@@ -17,7 +17,6 @@ class Scaled_PLayer(torch.nn.Module):
         max_degree=2,
         out_scale=1e-9,
         coeff_init=1e-2,
-        activation="tanh",
         dtype=torch.double,
     ):
         super().__init__()

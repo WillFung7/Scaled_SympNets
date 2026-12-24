@@ -1,6 +1,12 @@
 import numpy as np
 import torch
 import matplotlib.pyplot as plt
+import random
+
+seed = 3
+torch.manual_seed(seed)
+np.random.seed(seed)
+random.seed(seed)
 
 ############################################################################################
 ########################################## R Layer #########################################
@@ -44,24 +50,30 @@ class Scaled_RLayer(torch.nn.Module):
             raise ValueError(f"Unknown activation: {self.activation}")
 
     def forward(self, z, scale, dt=1.0):
+        scale = scale.squeeze(0)
+
+        W_scaled = self.W / scale
+
+        JW = torch.cat(
+            (
+                -W_scaled[:, self.dim:],
+                W_scaled[:, :self.dim],
+            ),
+            dim=1,
+        )
+
         for j in range(self.width):
-            zn = z / scale
 
-            wj = self.W[j]
-            bj = self.b[j]
-            aj = self.a[j]
+            s = z @ W_scaled[j] + self.b[j]
 
-            s = zn @ wj + bj
-            amp = dt * self.out_scale * aj * self.S_prime(s)
+            amp = (
+                dt
+                * self.out_scale
+                * self.a[j]
+                * self.S_prime(s)
+            )
 
-            # grad_z H = out_scale * a * S'(s) * (w / scale)
-            grad = amp.reshape(-1, 1) * (wj.reshape(1, -1) / scale)
-
-            # J_times_grad
-            grad_p = grad[:, :self.dim]
-            grad_q = grad[:, self.dim:]
-            dz = torch.cat([-grad_q, grad_p], dim=1)
-            z = z + dz
+            z = z + amp[:, None] * JW[j]
 
         return z
 
@@ -117,155 +129,102 @@ class ScaledRSympNet(torch.nn.Module):
 ############################################################################################
 
 # Input scaling (p/q scaling)
-def input_scale(X_train, dim=3):
+def input_scale(X_train, dim = 3):
     p_scale = X_train[:, :dim].std(dim=0).clamp_min(1e-12)
     q_scale = X_train[:, dim:].std(dim=0).clamp_min(1e-12)
     return p_scale, q_scale
 
 # Output scaling
+
 def output_scale(
     p_scale, q_scale, dim,
     X_train, Delta_train,
-    n_layers=1, width=8,
-    device=torch.device("cpu"), dtype=torch.double,
-    os_min=1e-12, os_max=1e-7, os_N=11,
+    n_layers=8, width=32,
+    device=torch.device("cpu"),
+    dtype=torch.double,
+    os_min=1e-12,
+    os_max=1e-5,
+    os_N=29,
     coeff_init=1e-2,
     activation="tanh",
     batch_size=4096,
 ):
-    assert os_min > 0 and os_max > 0
+    os_arr = np.logspace(
+        np.log10(os_min),
+        np.log10(os_max),
+        os_N
+    )
 
-    os_arr = 10 ** np.linspace(np.log10(os_min), np.log10(os_max), os_N)
-
-    # Use a subset so this is cheap
     Xb = X_train[:batch_size]
     Db = Delta_train[:batch_size]
 
     with torch.no_grad():
-        delta_comp_rmse = torch.sqrt(torch.mean(Db**2, dim=0)).detach().cpu().numpy()
-        delta_global_rmse = torch.sqrt(torch.mean(Db**2)).item()
+        true_rms = torch.sqrt(
+            torch.mean(Db**2, dim=0)
+        ).cpu().numpy()
 
-    print("Delta train component RMSE:")
-    print(delta_comp_rmse)
-    print("Delta train global RMSE:", delta_global_rmse)
+    score_arr = []
+    pred_rms_arr = []
 
-    score_arr = np.zeros(os_N)
+    for oscale in os_arr:
 
-    for i, oscale in enumerate(os_arr):
+        torch.manual_seed(1234)
+
         model_temp = ScaledRSympNet(
-                p_scale=p_scale,
-                q_scale=q_scale,
-                dim=dim,
-                n_layers=n_layers,
-                width=width,
-                out_scale=oscale,
-                coeff_init=coeff_init,
-                activation=activation,
-                dtype=dtype,
-            ).to(device=device, dtype=dtype)
+            p_scale=p_scale,
+            q_scale=q_scale,
+            dim=dim,
+            n_layers=n_layers,
+            width=width,
+            out_scale=float(oscale),
+            coeff_init=coeff_init,
+            activation=activation,
+            dtype=dtype,
+        ).to(device=device, dtype=dtype)
 
-        model_temp.eval()
         with torch.no_grad():
-            Y0 = model_temp(Xb)
-            D0 = Y0 - Xb
+            D0 = model_temp(Xb) - Xb
 
-            D0_RMSE = torch.sqrt(torch.mean(D0**2, dim=0)).detach().cpu().numpy() 
-            score = np.linalg.norm((D0_RMSE - delta_global_rmse) / np.maximum(delta_global_rmse, 1e-20))
-            
-        score_arr[i] = score
-    plt.plot(os_arr, score_arr, "-o")
-    plt.xlabel("output scales")
-    plt.xscale("log")
-    plt.yscale("log")
-    plt.show()
+            pred_rms = torch.sqrt(
+                torch.mean(D0**2, dim=0)
+            ).cpu().numpy()
+
+        # Component-wise relative mismatch
+        relative = (
+            pred_rms - true_rms
+        ) / np.maximum(true_rms, 1e-20)
+
+        score = np.mean(relative**2)
+
+        score_arr.append(score)
+        pred_rms_arr.append(pred_rms)
+
+    score_arr = np.asarray(score_arr)
+    pred_rms_arr = np.asarray(pred_rms_arr)
+
+    names = ["px", "py", "dp", "x", "y", "z"]
+
+    # fig, ax = plt.subplots(figsize=(8, 5))
+
+    # for k, name in enumerate(names):
+    #     ax.loglog(
+    #         os_arr,
+    #         pred_rms_arr[:, k] / max(true_rms[k], 1e-20),
+    #         label=name,
+    #     )
+
+    # ax.axhline(1.0, color="black", ls="--")
+    # ax.set_xlabel("out_scale")
+    # ax.set_ylabel("Initial predicted / true residual RMS")
+    # ax.legend()
+    # ax.grid(True)
+    # plt.show()
+
     best_i = np.argmin(score_arr)
     best_os = os_arr[best_i]
+
+    print("Best out_scale:", best_os)
+    print("Relative component RMS ratios:")
+    print(dict(zip(names, pred_rms_arr[best_i] / true_rms)))
+
     return best_os
-
-############################################################################################
-########################################## Loader ##########################################
-############################################################################################
-
-
-def load_scaled_rsnn(
-    checkpoint_path,
-    device="cpu",
-):
-    checkpoint_path = Path(checkpoint_path)
-
-    if not checkpoint_path.exists():
-        raise FileNotFoundError(
-            f"Checkpoint not found: {checkpoint_path}"
-        )
-
-    checkpoint = torch.load(
-        checkpoint_path,
-        map_location=device,
-        weights_only=False,
-    )
-
-    config = checkpoint["model_config"]
-
-    dtype_name = config.get("dtype", "float64")
-
-    if dtype_name == "float64":
-        dtype = torch.float64
-    elif dtype_name == "float32":
-        dtype = torch.float32
-    else:
-        raise ValueError(f"Unsupported dtype: {dtype_name}")
-
-    p_scale = checkpoint["p_scale"].to(
-        device=device,
-        dtype=dtype,
-    )
-
-    q_scale = checkpoint["q_scale"].to(
-        device=device,
-        dtype=dtype,
-    )
-
-    model = rsnn.ScaledRSympNet(
-        p_scale=p_scale,
-        q_scale=q_scale,
-        dim=config["dim"],
-        n_layers=config["n_layers"],
-        width=config["width"],
-        out_scale=config["out_scale"],
-        activation=config["activation"],
-
-        # This value only affects initial random coefficients.
-        # The saved state_dict immediately overwrites them.
-        coeff_init=config.get("coeff_init", 1e-2),
-
-        dtype=dtype,
-    ).to(
-        device=device,
-        dtype=dtype,
-    )
-
-    model.load_state_dict(
-        checkpoint["model_state_dict"],
-        strict=True,
-    )
-
-    model.eval()
-
-    M_linear = checkpoint["M_linear"].to(
-        device=device,
-        dtype=dtype,
-    )
-
-    delta_scale = checkpoint["delta_scale"].to(
-        device=device,
-        dtype=dtype,
-    )
-
-    return {
-        "model": model,
-        "M_linear": M_linear,
-        "delta_scale": delta_scale,
-        "dtype": dtype,
-        "device": torch.device(device),
-        "checkpoint": checkpoint,
-    }

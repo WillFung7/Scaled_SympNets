@@ -8,14 +8,13 @@ import torch
 # Assumes [p; q] ordering
 # Data is arranged as [N_turn, N_var, N_part]
 def symplectic_scaler(Data, dim = 3):
-    
     ranges = np.max(Data, axis=(0, 2)) - np.min(Data, axis=(0, 2))
 
     # Avoid divide-by-zero
     eps = 1e-15
     ranges = np.maximum(ranges, eps)
 
-    scales = np.ones(2* dim)
+    scales = np.ones(2 * dim)
 
     pairs = [(i, i + dim) for i in range(dim)]
     for ip, iq in pairs:
@@ -31,10 +30,14 @@ def symplectic_scaler(Data, dim = 3):
 def transform_symplectic(Data, scales):
     return Data * scales[None, :, None]
 
-def inverse_transform_symplectic(Data_scaled, scales, dim = 3):
+def inverse_transform_symplectic(Data_scaled, scales):
     return Data_scaled / scales[None, :, None]
 
-def delta_scales(X_train, y_train, dim=3, eps=1e-15):
+def delta_scales(X_train, y_train, dim = 3, eps=1e-15):
+    """
+    Pairwise scale for [px, py, dp, x, y, z].
+    Pairs are (px,x), (py,y), (dp,z).
+    """
     pairs = [(i, i + dim) for i in range(dim)]
 
     with torch.no_grad():
@@ -112,6 +115,12 @@ def ML_Dataset(Data, start_traj, skip_traj, turns_train, dim = 3, device=torch.d
     
     return X_train, X_test, Y_train, Y_test, Delta_train, Delta_test, idx
 
+def transform_symplectic_numpy(Data, scales):
+    return Data * scales[None, :]
+
+def inverse_transform_symplectic_numpy(Data, scales):
+    return Data / scales[None, :]
+
 def transform_symplectic_ML(Data, scales):
     return Data.cpu().numpy() * scales[None, :]
 
@@ -129,41 +138,55 @@ def evaluate_delta_rmse(
     Y,
     delta_scale,
     batch_size=4096,
+    coord_weights=None,
 ):
-    """
-    Evaluates normalized residual RMSE for map X -> Y.
-
-    Delta_true = Y - X
-    Delta_pred = model(X) - X
-    """
-
+    was_training = model.training
     model.eval()
 
-    err_list = []
+    if coord_weights is None:
+        coord_weights = torch.ones(
+            X.shape[1], dtype=X.dtype, device=X.device
+        )
+    else:
+        coord_weights = torch.as_tensor(
+            coord_weights, dtype=X.dtype, device=X.device
+        )
 
-    for lo in range(0, X.shape[0], batch_size):
-        hi = min(lo + batch_size, X.shape[0])
+    squared_error_sum = torch.zeros(
+        X.shape[1], dtype=X.dtype, device=X.device
+    )
 
-        Xb = X[lo:hi]
-        Yb = Y[lo:hi]
+    with torch.no_grad():
+        for lo in range(0, X.shape[0], batch_size):
+            hi = min(lo + batch_size, X.shape[0])
 
-        with torch.no_grad():
+            Xb = X[lo:hi]
+            Yb = Y[lo:hi]
+
             Y_pred = model(Xb)
 
-        Delta_true = Yb - Xb
-        Delta_pred = Y_pred - Xb
+            err_norm = (Y_pred - Yb) / delta_scale
 
-        err_norm = (Delta_pred - Delta_true) / delta_scale
-        err_list.append(err_norm.detach())
+            squared_error_sum += err_norm.square().sum(dim=0)
 
-    err_all = torch.cat(err_list, dim=0)
+    model.train(was_training)
 
-    rmse = torch.sqrt(torch.mean(err_all**2))
-    comp_rmse = torch.sqrt(torch.mean(err_all**2, dim=0))
+    mse_comp = squared_error_sum / X.shape[0]
 
-    model.train()
+    comp_rmse = torch.sqrt(mse_comp)
 
-    return rmse.item(), comp_rmse.detach().cpu().numpy()
+    rmse = torch.sqrt(mse_comp.mean())
+
+    weighted_rmse = torch.sqrt(
+        (coord_weights * mse_comp).sum()
+        / coord_weights.sum()
+    )
+
+    return (
+        rmse.item(),
+        comp_rmse.cpu().numpy(),
+        weighted_rmse.item(),
+    )
 
 # Train sympnet using X_train, y_train
 def train_NN(sympnet, X_train, y_train, N_epochs, lr, criterion, losses, timestep = 1, print_every = 100):
@@ -214,17 +237,21 @@ def train_NN_delta(
     Y_test,
     delta_scale,
     N_epochs,
-    lr = 1e-4,
+    opt,
+    scheduler=None,
     losses = None,
     epochs_start=0,
     print_every=100,
     batch_size=1024,
     eval_batch_size=4096,
+    coord_weights = None,
 ):
     if losses is None:
         losses = []
-    opt = torch.optim.Adam(model.parameters(), lr=lr)
     N = X_train.shape[0]
+
+    if coord_weights is None:
+        coord_weights = torch.ones(X_train.shape[1], dtype=X_train.dtype, device=X_train.device)
 
     for epoch in range(1, N_epochs + 1):
         perm = torch.randperm(N, device=X_train.device)
@@ -244,7 +271,11 @@ def train_NN_delta(
             Delta_pred_b = Y_pred - Xb
 
             err_norm = (Delta_pred_b - Delta_true_b) / delta_scale
-            loss = torch.mean(err_norm**2)
+            # loss = torch.mean(err_norm**2)
+            loss = (
+                (coord_weights * err_norm.square()).sum(dim=1)
+                / coord_weights.sum()
+            ).mean()
 
             opt.zero_grad(set_to_none=True)
             loss.backward()
@@ -261,21 +292,31 @@ def train_NN_delta(
         epoch_print = epochs_start + epoch
 
         if epoch % print_every == 0 or epoch == 1:
-            train_rmse, train_comp = evaluate_delta_rmse(
+            train_rmse, train_comp, train_weighted_rmse = evaluate_delta_rmse(
                 model,
                 X_train,
                 Y_train,
                 delta_scale,
                 batch_size=eval_batch_size,
+                coord_weights=coord_weights,
             )
 
-            test_rmse, test_comp = evaluate_delta_rmse(
+            test_rmse, test_comp, test_weighted_rmse = evaluate_delta_rmse(
                 model,
                 X_test,
                 Y_test,
                 delta_scale,
                 batch_size=eval_batch_size,
+                coord_weights=coord_weights,
             )
+
+            if scheduler is not None:
+                scheduler.step(test_weighted_rmse)
+
+            print(
+                "Learning rate:",
+                opt.param_groups[0]["lr"],
+                )
 
             print(
                 epoch_print,
@@ -287,13 +328,24 @@ def train_NN_delta(
                 test_rmse,
                 flush=True,
                 )
+            print(
+                epoch_print,
+                "loss:", epoch_loss,
+                "train normalized Delta RMSE:", train_rmse,
+                "test normalized Delta RMSE:", test_rmse,
+                "train weighted RMSE:", train_weighted_rmse,
+                "test weighted RMSE:", test_weighted_rmse,
+                flush=True,
+            )
+
             print("train component:")
             print(train_comp)
+
             print("test component:")
             print(test_comp)
             print()
                     
-    return losses, train_rmse, train_comp, test_rmse, test_comp
+    return losses, train_rmse, train_comp, test_rmse, test_comp, opt
 
 ############################################################################################
 ##################### Symplecticity Check and Jacobian Calculation #########################
@@ -343,7 +395,7 @@ def make_F_torch(model, dt=1.0):
 
     return F_torch
 
-def compute_defects(F_torch, X, dtype=torch.double, device="cpu", N_check = 500):
+def compute_defects(F_torch, X, dtype, device, N_check = 500):
     defects = []
     idx_check = np.random.choice(X.shape[0], size=N_check, replace=False)
 
@@ -361,7 +413,7 @@ def compute_defects(F_torch, X, dtype=torch.double, device="cpu", N_check = 500)
 ######################################## ML Rollout ########################################
 ############################################################################################
 
-def rollout_1step(sympnet, z0, N_turn, dtype, device, dt=1):
+def rollout_1step(sympnet, z0, N_turn, dtype, device):
     """
     sympnet: trained SNN model
     z0 [variable_number, particle_number]: initial trajectory(ies)
@@ -379,7 +431,7 @@ def rollout_1step(sympnet, z0, N_turn, dtype, device, dt=1):
     sympnet.eval()
     with torch.no_grad():
         for i in range(1, N_turn):
-            zt = sympnet(zt, dt)
+            zt = sympnet(zt)
             z[i] = zt.T.cpu().numpy()
     return z
 
@@ -405,4 +457,32 @@ def rollout_2step(sympnet, M, z0, N_turn, dtype, device):
         for i in range(1, N_turn):
             zt = sympnet(zt @ M_torch.T)
             z[i] = zt.T.cpu().numpy()
+    return z
+
+def rollout_teacher_batch(
+    model,
+    M,
+    z0,
+    n_steps,
+):
+    """
+    z0: torch tensor, shape (N_samples, 6)
+
+    Returns:
+        Phi_teacher^n_steps(z0)
+        shape (N_samples, 6)
+    """
+    model.eval()
+
+    M_torch = torch.as_tensor(
+        M,
+        dtype=z0.dtype,
+        device=z0.device,
+    )
+
+    z = z0.clone()
+
+    for _ in range(n_steps):
+        z = model(z @ M_torch.T)
+
     return z
