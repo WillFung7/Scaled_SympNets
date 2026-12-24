@@ -435,6 +435,28 @@ def rollout_1step(sympnet, z0, N_turn, dtype, device):
             z[i] = zt.T.cpu().numpy()
     return z
 
+def rollout_1step_strupnet(sympnet, z0, N_turn, dtype, device, dt):
+    """
+    sympnet: trained SNN model
+    z0 [variable_number, particle_number]: initial trajectory(ies)
+    N_turn: Number of turns to roll out
+    device: cpu or gpu
+    dtype: torch type
+    """
+    
+    N_var, N_part = z0.shape
+    z = np.zeros((N_turn, N_var, N_part)) # change to np.zeros((N_turn, N_part, N_var)) to get rid of .T 
+    z[0] = z0
+    zt = torch.tensor(z0, dtype = dtype, device=device).T
+
+    # Rollout for each particle
+    sympnet.eval()
+    with torch.no_grad():
+        for i in range(1, N_turn):
+            zt = sympnet(zt, dt)
+            z[i] = zt.T.cpu().numpy()
+    return z
+
 def rollout_2step(sympnet, M, z0, N_turn, dtype, device):
     """
     sympnet: trained SNN model

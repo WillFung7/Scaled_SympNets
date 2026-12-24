@@ -135,96 +135,61 @@ def input_scale(X_train, dim = 3):
     return p_scale, q_scale
 
 # Output scaling
-
 def output_scale(
     p_scale, q_scale, dim,
     X_train, Delta_train,
-    n_layers=8, width=32,
-    device=torch.device("cpu"),
-    dtype=torch.double,
-    os_min=1e-12,
-    os_max=1e-5,
-    os_N=29,
+    n_layers=1, width=8,
+    device=torch.device("cpu"), dtype=torch.double,
+    os_min=1e-12, os_max=1e-7, os_N=11,
     coeff_init=1e-2,
     activation="tanh",
     batch_size=4096,
 ):
-    os_arr = np.logspace(
-        np.log10(os_min),
-        np.log10(os_max),
-        os_N
-    )
+    assert os_min > 0 and os_max > 0
 
+    os_arr = 10 ** np.linspace(np.log10(os_min), np.log10(os_max), os_N)
+
+    # Use a subset so this is cheap
     Xb = X_train[:batch_size]
     Db = Delta_train[:batch_size]
 
     with torch.no_grad():
-        true_rms = torch.sqrt(
-            torch.mean(Db**2, dim=0)
-        ).cpu().numpy()
+        delta_comp_rmse = torch.sqrt(torch.mean(Db**2, dim=0)).detach().cpu().numpy()
+        delta_global_rmse = torch.sqrt(torch.mean(Db**2)).item()
 
-    score_arr = []
-    pred_rms_arr = []
+    print("Delta train component RMSE:")
+    print(delta_comp_rmse)
+    print("Delta train global RMSE:", delta_global_rmse)
 
-    for oscale in os_arr:
+    score_arr = np.zeros(os_N)
 
-        torch.manual_seed(1234)
-
+    for i, oscale in enumerate(os_arr):
         model_temp = ScaledRSympNet(
-            p_scale=p_scale,
-            q_scale=q_scale,
-            dim=dim,
-            n_layers=n_layers,
-            width=width,
-            out_scale=float(oscale),
-            coeff_init=coeff_init,
-            activation=activation,
-            dtype=dtype,
-        ).to(device=device, dtype=dtype)
+                p_scale=p_scale,
+                q_scale=q_scale,
+                dim=dim,
+                n_layers=n_layers,
+                width=width,
+                out_scale=oscale,
+                coeff_init=coeff_init,
+                activation=activation,
+                dtype=dtype,
+            ).to(device=device, dtype=dtype)
 
+        model_temp.eval()
         with torch.no_grad():
-            D0 = model_temp(Xb) - Xb
+            Y0 = model_temp(Xb)
+            D0 = Y0 - Xb
 
-            pred_rms = torch.sqrt(
-                torch.mean(D0**2, dim=0)
-            ).cpu().numpy()
-
-        # Component-wise relative mismatch
-        relative = (
-            pred_rms - true_rms
-        ) / np.maximum(true_rms, 1e-20)
-
-        score = np.mean(relative**2)
-
-        score_arr.append(score)
-        pred_rms_arr.append(pred_rms)
-
-    score_arr = np.asarray(score_arr)
-    pred_rms_arr = np.asarray(pred_rms_arr)
-
-    names = ["px", "py", "dp", "x", "y", "z"]
-
-    # fig, ax = plt.subplots(figsize=(8, 5))
-
-    # for k, name in enumerate(names):
-    #     ax.loglog(
-    #         os_arr,
-    #         pred_rms_arr[:, k] / max(true_rms[k], 1e-20),
-    #         label=name,
-    #     )
-
-    # ax.axhline(1.0, color="black", ls="--")
-    # ax.set_xlabel("out_scale")
-    # ax.set_ylabel("Initial predicted / true residual RMS")
-    # ax.legend()
-    # ax.grid(True)
-    # plt.show()
-
+            D0_RMSE = torch.sqrt(torch.mean(D0**2, dim=0)).detach().cpu().numpy() 
+            score = np.linalg.norm((D0_RMSE - delta_global_rmse) / np.maximum(delta_global_rmse, 1e-20))
+            
+        score_arr[i] = score
+    plt.plot(os_arr, score_arr, "-o")
+    plt.xlabel("output scales")
+    plt.xscale("log")
+    plt.yscale("log")
+    plt.show()
     best_i = np.argmin(score_arr)
     best_os = os_arr[best_i]
-
-    print("Best out_scale:", best_os)
-    print("Relative component RMS ratios:")
-    print(dict(zip(names, pred_rms_arr[best_i] / true_rms)))
-
     return best_os
