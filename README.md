@@ -1,7 +1,7 @@
 # Scaled Symplectic Neural Networks
 
 Python Implementation of Scaled Symplectic Neural Networks based on 
-Tapley's Ridge Symplectic Neural Networks (R-SympNets, P-SympNets)[1] to 
+Tapley's Ridge Symplectic Neural Networks (R-SympNets, P-SympNets) [1] to 
 model dynamical systems in accelerator physics with small-scale coordinates.
 
 ## Overview
