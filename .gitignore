@@ -1,0 +1,28 @@
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# macOS
+.DS_Store
+
+# Environments
+.venv/
+venv/
+.env
+
+# Generated results
+outputs/
+results/
+checkpoints/
+*.pt
+*.pth
+
+# HPC output
+slurm-*.out
+
