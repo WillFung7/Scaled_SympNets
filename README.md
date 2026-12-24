@@ -23,7 +23,8 @@ This repository also contains training, scaling, and analysis helper functions.
 This file also contains functions to help calculate the input and output scaling. 
 There are also functions for inference calculations, such as calculating rollout
 trajectories, and FMA and emittance calculations using batches. An example usage 
-of the scaled RSNN functions will also be included.
+of the scaled RSNN functions using a 2D Henon-like (4D Phase Space) Map is also 
+included.
 
 ## Repository Contents
 
@@ -31,6 +32,7 @@ of the scaled RSNN functions will also be included.
 - `scaled_psnn.py`: Scaled Polynomial SympNet implementation
 - `snn_helper.py`: Training, scaling, and analysis utilities
 - `BeamBeamSim_calc.py`: FMA and emittance calculation routines
+- `Henon_Map_Scaled_RSNN.ipynb`: Henon-like Map example usage
 
 ## Status
 Code is under development, but is publicly available for use.
